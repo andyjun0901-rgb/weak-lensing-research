@@ -2,240 +2,201 @@
 import pandas as pd
 import requests
 from pathlib import Path
-from io import BytesIO
-from PIL import Image
-from openpyxl import Workbook
-from openpyxl.drawing.image import Image as ExcelImage
-from openpyxl.styles import Font, PatternFill, Alignment
-from openpyxl.utils import get_column_letter
 import time
 
 # ==========================================
-# 1. SETTINGS
+# 1. PATHS AND SETTINGS
 # ==========================================
 
-CSV_FILE = "galaxies.csv"
-OUTPUT_FOLDER = Path("galaxy_images")
-NUMBER_OF_GALAXIES = 10
+ROOT = Path(__file__).resolve().parent.parent
 
-IMAGE_WIDTH = 256
-IMAGE_HEIGHT = 256
-IMAGE_SCALE = 0.4
+INPUT_FILE = ROOT / "data" / "sdss_dr19_galaxies_complete.csv"
+IMAGE_DIR = ROOT / "data" / "galaxy_images"
+MANIFEST_FILE = IMAGE_DIR / "image_manifest.csv"
 
-IMAGE_API = (
-    "https://skyserver.sdss.org/dr20/"
+IMAGE_DIR.mkdir(parents=True, exist_ok=True)
+
+BASE_URL = (
+    "https://skyserver.sdss.org/dr19/"
     "SkyServerWS/ImgCutout/getjpeg"
 )
 
-OUTPUT_FOLDER.mkdir(exist_ok=True)
+IMAGE_SIZE = 256
+SCALE = 0.396127
+
+MAX_RETRIES = 3
+DELAY = 0.3
+
 
 # ==========================================
-# 2. LOAD ORIGINAL SDSS DATA
+# 2. LOAD GALAXY DATA
 # ==========================================
-
-print("Loading SDSS galaxy data...")
 
 df = pd.read_csv(
-    CSV_FILE,
-    dtype={"objid": str}
+    INPUT_FILE,
+    dtype={"Object_ID": str}
 )
 
-df.columns = df.columns.str.strip()
+required_columns = ["Object_ID", "RA", "DEC"]
 
-required = ["objid", "ra", "dec"]
-
-for col in required:
+for col in required_columns:
     if col not in df.columns:
-        raise ValueError(
-            f"Missing column: {col}"
-        )
+        raise ValueError(f"Missing column: {col}")
 
-df = df.head(NUMBER_OF_GALAXIES).copy()
+print("Total galaxies:", len(df))
 
-print(f"Loaded {len(df)} galaxies.")
 
 # ==========================================
-# 3. DOWNLOAD GALAXY IMAGES
+# 3. LOAD EXISTING DOWNLOAD RECORDS
+# ==========================================
+
+if MANIFEST_FILE.exists():
+    manifest = pd.read_csv(
+        MANIFEST_FILE,
+        dtype={"Object_ID": str}
+    )
+
+    completed = set(
+        manifest.loc[
+            manifest["Status"] == "success",
+            "Object_ID"
+        ]
+    )
+else:
+    manifest = pd.DataFrame(
+        columns=[
+            "Object_ID",
+            "RA",
+            "DEC",
+            "Filename",
+            "Status"
+        ]
+    )
+
+    completed = set()
+
+
+# ==========================================
+# 4. DOWNLOAD IMAGES
 # ==========================================
 
 session = requests.Session()
-image_paths = []
 
-for i, galaxy in df.iterrows():
+for index, row in df.iterrows():
 
-    objid = str(galaxy["objid"])
-    ra = float(galaxy["ra"])
-    dec = float(galaxy["dec"])
+    object_id = str(row["Object_ID"])
+    ra = row["RA"]
+    dec = row["DEC"]
 
-    print(f"\nGalaxy {len(image_paths) + 1}/{len(df)}")
-    print(f"Object ID: {objid}")
+    image_path = IMAGE_DIR / f"{object_id}.jpg"
 
-    params = {
-        "ra": ra,
-        "dec": dec,
-        "scale": IMAGE_SCALE,
-        "width": IMAGE_WIDTH,
-        "height": IMAGE_HEIGHT
-    }
+    # Skip existing successful images
+    if object_id in completed and image_path.exists():
+        continue
 
-    filepath = OUTPUT_FOLDER / f"{objid}.jpg"
-
-    try:
-        response = session.get(
-            IMAGE_API,
-            params=params,
-            timeout=30
-        )
-
-        response.raise_for_status()
-
-        image = Image.open(
-            BytesIO(response.content)
-        ).convert("RGB")
-
-        image.save(filepath, quality=95)
-
-        image_paths.append(str(filepath))
-
-        print("Image downloaded successfully!")
-
-    except Exception as e:
-        print(f"Download failed: {e}")
-        image_paths.append("")
-
-    time.sleep(0.5)
-
-# ==========================================
-# 4. SAVE COMPLETE CSV
-# ==========================================
-
-df["image_file"] = image_paths
-
-df.to_csv(
-    "galaxies_with_images.csv",
-    index=False
-)
-
-print("\nCSV file created.")
-
-# ==========================================
-# 5. CREATE EXCEL WORKBOOK
-# ==========================================
-
-print("Creating Excel workbook...")
-
-wb = Workbook()
-ws = wb.active
-ws.title = "Galaxy Data"
-
-columns = list(df.columns)
-
-# Preserve large Object IDs as text
-ws.append(columns + ["Galaxy Image"])
-
-for col_num, name in enumerate(
-    columns + ["Galaxy Image"], start=1
-):
-    cell = ws.cell(row=1, column=col_num)
-    cell.font = Font(
-        bold=True,
-        color="FFFFFF"
-    )
-    cell.fill = PatternFill(
-        "solid",
-        fgColor="17365D"
-    )
-    cell.alignment = Alignment(
-        horizontal="center"
-    )
-
-image_column = len(columns) + 1
-
-for row_number, (_, galaxy) in enumerate(
-    df.iterrows(), start=2
-):
-
-    for col_number, column in enumerate(
-        columns, start=1
-    ):
-        value = galaxy[column]
-
-        if pd.isna(value):
-            value = None
-
-        if column == "objid" and value is not None:
-            value = str(value)
-
-        ws.cell(
-            row=row_number,
-            column=col_number,
-            value=value
-        )
-
-    ws.row_dimensions[row_number].height = 125
-
-    image_path = galaxy["image_file"]
-
-    if image_path and Path(image_path).exists():
-
-        excel_image = ExcelImage(image_path)
-
-        excel_image.width = 160
-        excel_image.height = 160
-
-        cell_location = (
-            f"{get_column_letter(image_column)}"
-            f"{row_number}"
-        )
-
-        ws.add_image(
-            excel_image,
-            cell_location
-        )
-
-# ==========================================
-# 6. FORMAT EXCEL
-# ==========================================
-
-for col_number, column in enumerate(
-    columns, start=1
-):
-
-    letter = get_column_letter(col_number)
-
-    if column == "objid":
-        ws.column_dimensions[letter].width = 23
-
-    elif column == "image_file":
-        ws.column_dimensions[letter].width = 35
+    if pd.isna(ra) or pd.isna(dec):
+        status = "missing_coordinates"
 
     else:
-        ws.column_dimensions[letter].width = 23
 
-ws.column_dimensions[
-    get_column_letter(image_column)
-].width = 25
+        params = {
+            "ra": float(ra),
+            "dec": float(dec),
+            "scale": SCALE,
+            "width": IMAGE_SIZE,
+            "height": IMAGE_SIZE,
+            "opt": ""
+        }
 
-ws.freeze_panes = "A2"
-ws.auto_filter.ref = ws.dimensions
+        status = "failed"
+
+        for attempt in range(1, MAX_RETRIES + 1):
+
+            try:
+
+                response = session.get(
+                    BASE_URL,
+                    params=params,
+                    timeout=30
+                )
+
+                response.raise_for_status()
+
+                # Verify that the response is JPEG data
+                if not response.content.startswith(b"\xff\xd8\xff"):
+                    raise ValueError(
+                        "Response is not a valid JPEG image."
+                    )
+
+                image_path.write_bytes(response.content)
+
+                status = "success"
+                break
+
+            except Exception as error:
+
+                print(
+                    f"Failed {object_id}, "
+                    f"attempt {attempt}: {error}"
+                )
+
+                time.sleep(attempt * 2)
+
+        time.sleep(DELAY)
+
+    # Update manifest
+    new_record = {
+        "Object_ID": object_id,
+        "RA": ra,
+        "DEC": dec,
+        "Filename": image_path.name,
+        "Status": status
+    }
+
+    manifest = pd.concat(
+        [manifest, pd.DataFrame([new_record])],
+        ignore_index=True
+    )
+
+    # Save progress after every galaxy
+    manifest.to_csv(
+        MANIFEST_FILE,
+        index=False
+    )
+
+    if (index + 1) % 25 == 0:
+        successful = (manifest["Status"] == "success").sum()
+
+        print(
+            f"Progress: {index + 1}/{len(df)} | "
+            f"Successful: {successful}"
+        )
+
 
 # ==========================================
-# 7. SAVE EXCEL FILE
+# 5. FINAL SUMMARY
 # ==========================================
 
-excel_filename = "galaxies_with_images.xlsx"
+success_count = (
+    manifest["Status"] == "success"
+).sum()
 
-wb.save(excel_filename)
+failed_count = (
+    manifest["Status"] == "failed"
+).sum()
 
-print("\n================================")
-print("PROCESS COMPLETED")
-print("================================")
-print(f"Galaxies processed: {len(df)}")
-print(
-    "Images downloaded:",
-    sum(bool(path) for path in image_paths)
-)
-print("CSV: galaxies_with_images.csv")
-print("Excel: galaxies_with_images.xlsx")
-print("Images folder: galaxy_images")
-print("================================")
+missing_count = (
+    manifest["Status"] == "missing_coordinates"
+).sum()
+
+print("\n========== IMAGE COLLECTION COMPLETE ==========")
+
+print("Total galaxies:", len(df))
+print("Successful images:", success_count)
+print("Failed images:", failed_count)
+print("Missing coordinates:", missing_count)
+
+print("Image folder:", IMAGE_DIR)
+print("Manifest:", MANIFEST_FILE)
+
+session.close()
