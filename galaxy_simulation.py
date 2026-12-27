@@ -5,58 +5,80 @@ import pandas as pd
 import time
 from pathlib import Path
 
-# ==========================================
+# ==================================================
 # 1. CONFIGURATION
-# ==========================================
+# ==================================================
 
 ROOT = Path(__file__).resolve().parent.parent
 
-INPUT = ROOT / "data" / "sdss_dr19_master_catalog.csv"
+INPUT = (
+    ROOT / "data_collection" / "data" /
+    "processed" / "sdss_dr20_galsim_input.csv"
+)
 
-OUTPUT = ROOT / "simulation" / "galaxy_models_v2"
+# Separate output: never overwrite old simulations
+OUTPUT = ROOT / "simulation" / "galaxy_models_dr20_100k"
 OUTPUT.mkdir(parents=True, exist_ok=True)
 
 MANIFEST = OUTPUT / "simulation_manifest.csv"
 
 PIXEL_SCALE = 0.396127
 IMAGE_SIZE = 128
-SEED = 42
+MAX_IMAGE_SIZE = 1024
+
+SEED = 2027
 
 GS_PARAMS = galsim.GSParams(
     folding_threshold=0.01,
     maximum_fft_size=4096
 )
 
-# ==========================================
+CHECKPOINT_INTERVAL = 100
+
+# ==================================================
 # 2. LOAD DATA
-# ==========================================
+# ==================================================
+
+print("=" * 55, flush=True)
+print("SDSS DR20 GALAXY SIMULATION", flush=True)
+print("=" * 55, flush=True)
+
+print("Loading catalog...", flush=True)
 
 df = pd.read_csv(
     INPUT,
     dtype={"Object_ID": str}
 )
 
+print("Catalog rows:", len(df), flush=True)
+
 required = [
     "Object_ID",
-    "Angular_Size",
     "Axis_Ratio",
     "Position_Angle",
-    "PSF_Size",
     "SNR",
+    "Angular_Size",
+    "PSF_Size",
     "FracDeV"
 ]
 
 missing = [
-    c for c in required
-    if c not in df.columns
+    col for col in required
+    if col not in df.columns
 ]
 
 if missing:
     raise ValueError(f"Missing columns: {missing}")
 
-# ==========================================
+if df["Object_ID"].isna().any():
+    raise ValueError("Missing Object_ID values")
+
+if df["Object_ID"].duplicated().any():
+    raise ValueError("Duplicate Object_ID values")
+
+# ==================================================
 # 3. RESUME PREVIOUS PROGRESS
-# ==========================================
+# ==================================================
 
 records = {}
 
@@ -77,58 +99,85 @@ completed = {
     and (OUTPUT / f"{obj_id}.npz").exists()
 }
 
-print("Total galaxies:", len(df), flush=True)
-print("Already completed:", len(completed), flush=True)
-print("Remaining:", len(df) - len(completed), flush=True)
+print("Previously completed:", len(completed), flush=True)
+
+# ==================================================
+# 4. GALAXY SIMULATION
+# ==================================================
 
 start_time = time.time()
-
-# ==========================================
-# 4. GALAXY SIMULATION
-# ==========================================
 
 for i, row in df.iterrows():
 
     obj_id = row["Object_ID"]
 
+    # Resume successful simulations
     if obj_id in completed:
         continue
 
+    output_file = OUTPUT / f"{obj_id}.npz"
+
+    record = {
+        "Object_ID": obj_id,
+        "Status": "Failed",
+        "Image_Size": np.nan,
+        "Noise_Sigma": np.nan,
+        "Error": ""
+    }
+
     try:
+
+        # ------------------------------------------
+        # LOAD PARAMETERS
+        # ------------------------------------------
 
         radius = float(row["Angular_Size"])
         q = float(row["Axis_Ratio"])
-        angle = float(row["Position_Angle"]) % 180
+        angle = float(row["Position_Angle"])
         psf_size = float(row["PSF_Size"])
         snr = float(row["SNR"])
         fracdev = float(row["FracDeV"])
 
         values = [
-            radius,
-            q,
-            angle,
-            psf_size,
-            snr,
-            fracdev
+            radius, q, angle,
+            psf_size, snr, fracdev
         ]
 
         if not np.all(np.isfinite(values)):
             raise ValueError("Nonfinite parameters")
 
-        if not (
-            radius > 0
-            and 0 < q <= 1
-            and psf_size > 0
-            and snr > 0
-            and 0 <= fracdev <= 1
-        ):
-            raise ValueError("Invalid parameters")
+        # ------------------------------------------
+        # VALIDATION
+        # ------------------------------------------
 
-        # ==================================
-        # 5. BUILD GALAXY PROFILE
-        # ==================================
+        if not (radius > 0):
+            raise ValueError("Invalid galaxy size")
+
+        if not (0 < q <= 1):
+            raise ValueError("Invalid axis ratio")
+
+        if not (0 <= angle < 180):
+            raise ValueError("Invalid position angle")
+
+        if not (psf_size > 0):
+            raise ValueError("Invalid PSF size")
+
+        if not (snr > 0):
+            raise ValueError("Invalid SNR")
+
+        if not (0 <= fracdev <= 1):
+            raise ValueError("Invalid FracDeV")
+
+        # ------------------------------------------
+        # BUILD DISK + BULGE
+        # ------------------------------------------
 
         components = []
+
+        # Simplified model:
+        # Both components use the measured galaxy
+        # half-light radius because separate component
+        # radii are unavailable in this catalog.
 
         if fracdev < 1:
 
@@ -156,21 +205,25 @@ for i, row in df.iterrows():
 
         if len(components) == 1:
             galaxy = components[0]
+
         else:
             galaxy = galsim.Add(components)
 
+        # Apply observed axis ratio and position angle
         galaxy = galaxy.shear(
             q=q,
             beta=angle * galsim.degrees
         )
 
-        # ==================================
-        # 6. ADAPTIVE IMAGE SIZE
-        # ==================================
+        # ------------------------------------------
+        # ADAPTIVE IMAGE SIZE
+        # ------------------------------------------
 
         required_size = int(np.ceil(
-            (12 * radius / np.sqrt(q)
-             + 6 * psf_size) / PIXEL_SCALE
+            (
+                12 * radius / np.sqrt(q)
+                + 6 * psf_size
+            ) / PIXEL_SCALE
         ))
 
         image_size = max(
@@ -178,28 +231,27 @@ for i, row in df.iterrows():
             required_size
         )
 
-        # Keep image dimensions even
         image_size += image_size % 2
 
-        if image_size > 1024:
+        if image_size > MAX_IMAGE_SIZE:
             raise ValueError(
-                "Galaxy requires an oversized image"
+                f"Image too large: {image_size}"
             )
 
-        # ==================================
-        # 7. CLEAN GALAXY IMAGE
-        # ==================================
+        # ------------------------------------------
+        # CLEAN IMAGE
+        # ------------------------------------------
 
         clean = galaxy.drawImage(
             nx=image_size,
             ny=image_size,
             scale=PIXEL_SCALE,
-            method="real_space"
+            method="auto"
         )
 
-        # ==================================
-        # 8. PSF CONVOLUTION
-        # ==================================
+        # ------------------------------------------
+        # PSF CONVOLUTION
+        # ------------------------------------------
 
         psf = galsim.Gaussian(
             fwhm=psf_size,
@@ -215,7 +267,7 @@ for i, row in df.iterrows():
             nx=image_size,
             ny=image_size,
             scale=PIXEL_SCALE,
-            method="fft"
+            method="auto"
         )
 
         psf_image = psf.drawImage(
@@ -224,9 +276,9 @@ for i, row in df.iterrows():
             scale=PIXEL_SCALE
         )
 
-        # ==================================
-        # 9. ADD GAUSSIAN NOISE
-        # ==================================
+        # ------------------------------------------
+        # GAUSSIAN NOISE
+        # ------------------------------------------
 
         noise_sigma = (
             np.sqrt(
@@ -242,6 +294,7 @@ for i, row in df.iterrows():
 
         noisy = convolved.copy()
 
+        # Deterministic seed for reproducibility
         rng = galsim.BaseDeviate(SEED + i)
 
         noisy.addNoise(
@@ -251,12 +304,12 @@ for i, row in df.iterrows():
             )
         )
 
-        # ==================================
-        # 10. SAVE ARRAYS
-        # ==================================
+        # ------------------------------------------
+        # SAVE SIMULATION
+        # ------------------------------------------
 
         np.savez_compressed(
-            OUTPUT / f"{obj_id}.npz",
+            output_file,
 
             clean=clean.array,
             convolved=convolved.array,
@@ -277,38 +330,32 @@ for i, row in df.iterrows():
             random_seed=SEED + i
         )
 
-        records[obj_id] = {
-            "Object_ID": obj_id,
+        record.update({
             "Status": "Success",
-            "Noise_Sigma": noise_sigma,
             "Image_Size": image_size,
-            "Error": ""
-        }
+            "Noise_Sigma": noise_sigma
+        })
 
-    except Exception as e:
+    except Exception as error:
 
-        records[obj_id] = {
-            "Object_ID": obj_id,
-            "Status": "Failed",
-            "Noise_Sigma": np.nan,
-            "Image_Size": np.nan,
-            "Error": str(e)
-        }
+        record["Status"] = "Failed"
+        record["Error"] = str(error)
 
-        print(
-            f"Failed: {obj_id} | {e}",
-            flush=True
+    # ----------------------------------------------
+    # SAVE RECORD
+    # ----------------------------------------------
+
+    records[obj_id] = record
+
+    # Checkpoint every 100 rows
+    if (i + 1) % CHECKPOINT_INTERVAL == 0:
+
+        pd.DataFrame(
+            records.values()
+        ).to_csv(
+            MANIFEST,
+            index=False
         )
-
-    # Save progress after every galaxy
-
-    pd.DataFrame(
-        records.values()
-    ).to_csv(MANIFEST, index=False)
-
-    if (i + 1) % 10 == 0:
-
-        elapsed = time.time() - start_time
 
         success = sum(
             r["Status"] == "Success"
@@ -320,44 +367,54 @@ for i, row in df.iterrows():
             for r in records.values()
         )
 
+        skipped = sum(
+            r["Status"] == "Skipped_Missing_PA"
+            for r in records.values()
+        )
+
+        elapsed = (time.time() - start_time) / 60
+
         print(
             f"Processed {i+1}/{len(df)}"
             f" | Success: {success}"
             f" | Failed: {failed}"
-            f" | Elapsed: {elapsed/60:.1f} min",
+            f" | Elapsed: {elapsed:.1f} min",
             flush=True
         )
 
-# ==========================================
-# 11. FINAL RESULTS
-# ==========================================
+# ==================================================
+# 5. FINAL MANIFEST
+# ==================================================
 
-manifest = pd.DataFrame(records.values())
+manifest = pd.DataFrame(
+    records.values()
+)
 
 manifest.to_csv(
     MANIFEST,
     index=False
 )
 
-print("\n========== FINAL RESULTS ==========")
+print("\n" + "=" * 55)
+print("FINAL RESULTS")
+print("=" * 55)
 
-print("Total galaxies:", len(df))
+print("Catalog galaxies:", len(df))
+print("Position angles available:",
+      df["Position_Angle"].notna().sum())
+
+print("\nSimulation status:")
+print(manifest["Status"].value_counts())
+
+print("\nSuccessful image files:",
+      len(list(OUTPUT.glob("*.npz"))))
+
+print("\nOutput folder:", OUTPUT)
 
 print(
-    "Successful:",
-    (manifest["Status"] == "Success").sum()
-)
-
-print(
-    "Failed:",
-    (manifest["Status"] == "Failed").sum()
-)
-
-print(
-    "Total time:",
+    "\nTotal elapsed time:",
     round((time.time() - start_time) / 60, 2),
     "minutes"
 )
 
-print("Saved to:", OUTPUT)
-print("GALSIM SIMULATION FINISHED")
+print("\nGALAXY SIMULATION FINISHED")
